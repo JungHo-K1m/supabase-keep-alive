@@ -76,15 +76,29 @@ jobs:
 
             # upsert(POST + merge-duplicates): id=1 행이 없으면 생성, 있으면 갱신.
             # return=representation 으로 실제 써진 행을 돌려받아 no-op(0건)까지 검증.
-            : > /tmp/resp.txt   # 직전 프로젝트 응답 잔여 방지(연결 실패 시 curl이 파일을 안 씀)
-            HTTP_CODE=$(curl -s -m 20 -o /tmp/resp.txt -w "%{http_code}" \
-              -X POST "${URL}/rest/v1/keep_alive" \
-              -H "apikey: ${KEY}" \
-              -H "Authorization: Bearer ${KEY}" \
-              -H "Content-Type: application/json" \
-              -H "Prefer: resolution=merge-duplicates,return=representation" \
-              -d "{\"id\": 1, \"last_ping\": \"${NOW}\"}")
-            HTTP_CODE=${HTTP_CODE:-000}   # curl 자체 실행 실패(바이너리 부재 등) 대비 기본값
+            # 일시적 네트워크 장애/타임아웃(000)이나 5xx는 최대 3회까지 재시도 —
+            # upsert는 멱등이라 재전송해도 안전. (2026-11-21 #223: dream-bridge 1회성 000 실패)
+            HTTP_CODE=000
+            CURL_RC=0
+            for ATTEMPT in 1 2 3; do
+              : > /tmp/resp.txt   # 직전 응답 잔여 방지(연결 실패 시 curl이 파일을 안 씀)
+              HTTP_CODE=$(curl -s -m 20 -o /tmp/resp.txt -w "%{http_code}" \
+                -X POST "${URL}/rest/v1/keep_alive" \
+                -H "apikey: ${KEY}" \
+                -H "Authorization: Bearer ${KEY}" \
+                -H "Content-Type: application/json" \
+                -H "Prefer: resolution=merge-duplicates,return=representation" \
+                -d "{\"id\": 1, \"last_ping\": \"${NOW}\"}")
+              CURL_RC=$?                    # 6=DNS 실패, 7=연결 거부, 28=타임아웃
+              HTTP_CODE=${HTTP_CODE:-000}   # curl 자체 실행 실패(바이너리 부재 등) 대비 기본값
+              if [ "${HTTP_CODE}" != "000" ] && [ "${HTTP_CODE}" -lt 500 ]; then
+                break
+              fi
+              if [ "${ATTEMPT}" -lt 3 ]; then
+                echo "  [RETRY] ${NAME}  시도 ${ATTEMPT}/3 실패 (HTTP ${HTTP_CODE}, curl exit ${CURL_RC}) — 15초 후 재시도"
+                sleep 15
+              fi
+            done
 
             # 응답이 JSON 배열일 때만 행 수/last_ping 추출 (에러 응답 오판 방지)
             ROWS=$(jq 'if type == "array" then length else 0 end' /tmp/resp.txt 2>/dev/null || echo 0)
@@ -98,7 +112,7 @@ jobs:
             else
               # 실패 원인 분류 (정확한 진단)
               case "${HTTP_CODE}" in
-                000)         REASON="네트워크/DNS 실패 또는 타임아웃 (url 확인)";;
+                000)         REASON="네트워크/DNS 실패 또는 타임아웃 — 3회 재시도 후에도 실패, curl exit ${CURL_RC} (6=DNS, 28=타임아웃)";;
                 401|403)     REASON="인증 실패 (service_role key 만료/오류)";;
                 404)         REASON="404: keep_alive 테이블 없음 또는 url 오류";;
                 2*|3*)       REASON="성공응답이나 write 0건 (id=1 upsert 실패 — PK/unique 확인)";;
